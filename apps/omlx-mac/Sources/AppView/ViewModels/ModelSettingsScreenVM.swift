@@ -39,7 +39,7 @@ final class ModelSettingsScreenVM {
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
         case enableThinking, ssdNgramOffload
-        case deepseekV41CedPrefill, qwen4GdnDecodeWideProj, activationFp16
+        case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
@@ -68,6 +68,7 @@ final class ModelSettingsScreenVM {
         case dflashVerifyMode, dflashDraftWindowSize, dflashBlockSize
         case mtpEnabled, mtpAdaptiveMaxDepth
         case vlmMtpEnabled, vlmMtpDraftModel, vlmMtpDraftBlockSize
+        case loraAdapter
     }
 
     static var modelTypeOptions: [(String, String)] {
@@ -188,9 +189,9 @@ final class ModelSettingsScreenVM {
 
     static var mtpDepthOptions: [(String, String)] {
         let adaptive = String(localized: "settings.acceleration.mtp.depth.adaptive",
-                              defaultValue: "3 tokens (Default)",
-                              comment: "Default Lightning MTP adaptive maximum draft depth")
-        return [("3", adaptive)] + (4...6).map { depth in
+                              defaultValue: "Model default",
+                              comment: "Lightning MTP depth option that keeps the model's own default maximum")
+        return [("", adaptive)] + (3...8).map { depth in
             ("\(depth)", String(localized: "settings.acceleration.mtp.depth.option",
                                 defaultValue: "\(depth) tokens",
                                 comment: "Lightning MTP depth option; placeholder is the maximum draft token count"))
@@ -227,6 +228,9 @@ final class ModelSettingsScreenVM {
     /// (`VLM_MTP_DRAFTER_CONFIG_MODEL_TYPES`).
     static let vlmMtpDrafterConfigModelTypes: Set<String> = [
         "gemma4_assistant", "gemma4_unified_assistant", "qwen3_5_mtp",
+    ]
+    static let dflashDrafterConfigModelTypes: Set<String> = [
+        "muse_glimmer_assistant",
     ]
     static let diffusionUnsupportedCtKwargKeys: Set<String> = [
         "enable_thinking", "reasoning_effort", "preserve_thinking",
@@ -277,7 +281,6 @@ final class ModelSettingsScreenVM {
     var prefillHelperAvailable: Bool = true
     var prefillHelperStatus: PrefillHelperStatusDTO? = nil
     var prefillHelperBusy: Bool = false
-    var qwen4GdnDecodeWideProj: Bool = false
     var activationFp16Enabled: Bool = false
     var thinkingBudgetEnabled: Bool = false
     var thinkingBudgetTokens: String = "8192"
@@ -323,6 +326,9 @@ final class ModelSettingsScreenVM {
     /// Server fraction at the last load. An unchanged field sends it back even
     /// when it is outside the UI range, as the web admin does.
     private var loadedMoeResidentFraction: Double = 0.25
+
+    var loopcdEnabled: Bool = false
+    var loopcdSkipThinking: Bool = false
 
     // Chat-template kwargs — entries are the editor's view of the
     // (chat_template_kwargs, forced_ct_kwargs) server pair.
@@ -401,13 +407,17 @@ final class ModelSettingsScreenVM {
     // Experimental: native MTP
     var mtpEnabled: Bool = false
     /// Empty = adaptive depth.
-    var mtpAdaptiveMaxDepth: String = "3"
+    var mtpAdaptiveMaxDepth: String = ""
 
     // Experimental: VLM MTP (assistant-drafter speculative decoding for VLMs).
     // Block size is held as a string for the editor; empty = mlx-vlm default.
     var vlmMtpEnabled: Bool = false
     var vlmMtpDraftModel: String = ""
     var vlmMtpDraftBlockSize: String = ""
+
+    // LoRA adapter folder (empty = none) and the adapters the server found.
+    var loraAdapter: String = ""
+    var loraAdapters: [LoRAAdapterDTO] = []
 
     // Profiles
     var profiles: [ProfileDTO] = []
@@ -516,13 +526,13 @@ final class ModelSettingsScreenVM {
         model?.reasoningEffortOptions ?? []
     }
 
-    var isQwen4Exp: Bool { normalizedConfigModelType == "qwen4_exp" }
+    var isQwen4Exp: Bool { ["qwen4_exp", "qwen4_moe"].contains(normalizedConfigModelType) }
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
     /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
     /// Engram. Qwen4 is checked first, as in the web admin.
-    private var usesQwen4PleOffload: Bool { isQwen4Exp && qwen4PleSsdOffloadSupported }
+    private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
@@ -563,6 +573,8 @@ final class ModelSettingsScreenVM {
                comment: "Error shown when the MoE resident expert percent is outside 5-95")
     }
 
+    var loopcdSupported: Bool { model?.configModelType == "inkling2_loop" }
+
     var embeddingAudioSupported: Bool { model?.embeddingAudioSupported == true }
     var gpuPowerLimitSupported: Bool { model?.gpuPowerLimitSupported == true }
     /// The watt value when it is in the range the server accepts.
@@ -575,7 +587,7 @@ final class ModelSettingsScreenVM {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
         case .enableThinking, .ssdNgramOffload,
-             .deepseekV41CedPrefill, .qwen4GdnDecodeWideProj, .activationFp16,
+             .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
@@ -618,7 +630,7 @@ final class ModelSettingsScreenVM {
             return true
         case .mtpEnabled, .mtpAdaptiveMaxDepth, .vlmMtpEnabled, .vlmMtpDraftModel:
             return true
-        case .vlmMtpDraftBlockSize:
+        case .vlmMtpDraftBlockSize, .loraAdapter:
             return true
         case .alias, .modelType, .contextLength, .maxTokens:
             return false
@@ -717,6 +729,8 @@ final class ModelSettingsScreenVM {
             let profiles = try await client.listModelProfiles(id: modelID).profiles
             let templates = try await client.listProfileTemplates().templates
             let defaults = try await client.getGlobalSettings().sampling
+            // Optional: a server without the endpoint lists no adapters.
+            let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
             guard sequence == loadSequence else { return }
             if preservingEdits && profileDirty { return }
             self.allModels = models
@@ -757,7 +771,6 @@ final class ModelSettingsScreenVM {
                 self.prefillHelperNodeID = s?.prefillHelperNodeId ?? ""
                 self.prefillHelperLayers = s?.prefillHelperLayers
                 self.prefillHelperStatus = m.prefillHelper
-                self.qwen4GdnDecodeWideProj = s?.qwen4GdnDecodeWideProj ?? false
                 self.activationFp16Enabled = s?.activationFp16Enabled ?? false
                 self.thinkingBudgetEnabled = s?.thinkingBudgetEnabled ?? false
                 self.thinkingBudgetTokens = s?.thinkingBudgetTokens.map(String.init) ?? "8192"
@@ -786,6 +799,8 @@ final class ModelSettingsScreenVM {
                 self.guidedGrammar = s?.guidedGrammar ?? ""
                 self.moeExpertOffloadEnabled = m.moeExpertOffloadSupported == true
                     && (s?.moeExpertOffloadEnabled ?? false)
+                self.loopcdEnabled = s?.loopcdEnabled ?? false
+                self.loopcdSkipThinking = s?.loopcdSkipThinking ?? false
                 self.loadedMoeResidentFraction = s?.moeExpertOffloadResidentFraction ?? 0.25
                 self.moeExpertOffloadResidentPercent = Self.formatPct(self.loadedMoeResidentFraction * 100)
                 self.chatTemplateEntries = diffusionCompatibleChatTemplateEntries(
@@ -798,8 +813,7 @@ final class ModelSettingsScreenVM {
                 self.turboquantKvScheme = s?.turboquantKvScheme ?? "turboquant"
                 self.turboquantKvBits = s?.turboquantKvBits.map { Self.formatBits($0) } ?? "4"
                 self.qwen35AnePrefillSharedFraction = s?.qwen35AnePrefillSharedFraction.map { String($0) } ?? "1"
-                // Unset means on unless ANE prefill takes the same projections.
-                self.a8PrefillEnabled = s?.a8PrefillEnabled ?? !(s?.qwen35AnePrefillEnabled ?? false)
+                self.a8PrefillEnabled = s?.a8PrefillEnabled ?? false
                 self.a8PrefillMinTokens = s?.a8PrefillMinTokens.map(String.init) ?? "128"
                 self.qwen35AnePrefillEnabled = s?.qwen35AnePrefillEnabled ?? false
                 self.qwen35AnePrefillSequenceLength = s?.qwen35AnePrefillSequenceLength.map(String.init) ?? "2048"
@@ -832,15 +846,17 @@ final class ModelSettingsScreenVM {
                 self.dflashDraftWindowSize = s?.dflashDraftWindowSize.map(String.init) ?? ""
                 self.dflashBlockSize = s?.dflashBlockSize.map(String.init) ?? ""
                 self.mtpEnabled = s?.mtpEnabled ?? false
-                self.mtpAdaptiveMaxDepth = s?.mtpAdaptiveMaxDepth.flatMap { (3...6).contains($0) ? String($0) : nil } ?? "3"
+                self.mtpAdaptiveMaxDepth = s?.mtpAdaptiveMaxDepth.flatMap { (3...8).contains($0) ? String($0) : nil } ?? ""
                 self.vlmMtpEnabled = s?.vlmMtpEnabled ?? false
                 self.vlmMtpDraftModel = s?.vlmMtpDraftModel ?? ""
                 self.vlmMtpDraftBlockSize = s?.vlmMtpDraftBlockSize.map(String.init) ?? ""
+                self.loraAdapter = s?.loraAdapter ?? ""
                 self.activeProfileName = s?.activeProfileName
             }
             self.profiles = profiles
             self.templates = templates
             self.serverDefaultSampling = defaults
+            self.loraAdapters = adapters
             // Resolve display scope from the source_template of the active
             // model profile (if any) — so applying the "Balanced" preset
             // lights up the Preset chip, not the local model copy.
@@ -869,8 +885,8 @@ final class ModelSettingsScreenVM {
         }
         var patch = ModelSettingsPatch()
         switch field {
-        case .alias:                   patch.modelAlias = alias.isEmpty ? nil : alias
-        case .modelType:               patch.modelTypeOverride = modelTypeOverride.isEmpty ? nil : modelTypeOverride
+        case .alias:                   patch.modelAlias = .some(alias.isEmpty ? nil : alias)
+        case .modelType:               patch.modelTypeOverride = .some(modelTypeOverride.isEmpty ? nil : modelTypeOverride)
         case .contextLength:           patch.maxContextWindow = Int(contextLength)
         case .maxTokens:               patch.maxTokens = Int(maxTokens)
         case .temperature:
@@ -923,9 +939,6 @@ final class ModelSettingsScreenVM {
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
-        case .qwen4GdnDecodeWideProj:
-            guard isQwen4Exp else { return }
-            patch.qwen4GdnDecodeWideProj = qwen4GdnDecodeWideProj
         case .prefillHelper:
             guard prefillHelperSupported else { return }
             let off = prefillHelperNodeID.isEmpty
@@ -1090,11 +1103,12 @@ final class ModelSettingsScreenVM {
         case .dflashBlockSize:         patch.dflashBlockSize = Int(dflashBlockSize)
         case .mtpEnabled, .mtpAdaptiveMaxDepth:
             patch.mtpEnabled = mtpEnabled
-            patch.mtpAdaptiveMaxDepth = Int(mtpAdaptiveMaxDepth) ?? 3
+            patch.mtpAdaptiveMaxDepth = .some(Int(mtpAdaptiveMaxDepth))
             patch.mtpFixedDepth = .some(nil)
         case .vlmMtpEnabled:           patch.vlmMtpEnabled = vlmMtpEnabled
         case .vlmMtpDraftModel:        patch.vlmMtpDraftModel = vlmMtpDraftModel.isEmpty ? nil : vlmMtpDraftModel
         case .vlmMtpDraftBlockSize:    patch.vlmMtpDraftBlockSize = Int(vlmMtpDraftBlockSize)
+        case .loraAdapter:             patch.loraAdapter = loraAdapter
         }
         if thinkingForced { patch.enableThinking = .some(nil) }
         let targetModelID = modelID
@@ -1292,18 +1306,44 @@ final class ModelSettingsScreenVM {
         refreshProfileDirty()
     }
 
-    /// Options for SpecPrefill / DFlash draft-model dropdowns. Filters
-    /// out the current model so it can't pick itself as its own draft.
+    /// Options for the SpecPrefill draft-model dropdown. Filters out the
+    /// current model so it can't pick itself as its own draft.
     func draftModelOptions() -> [(String, String)] {
-        var out: [(String, String)] = [
-            ("", String(localized: "settings.draft_model.placeholder",
-                        defaultValue: "Select draft model…",
-                        comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker")),
-        ]
+        var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
             out.append((m.modelPath ?? m.id, m.id))
         }
         return out
+    }
+
+    private static var draftModelPlaceholder: (String, String) {
+        ("", String(localized: "settings.draft_model.placeholder",
+                    defaultValue: "Select draft model…",
+                    comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker"))
+    }
+
+    func dflashDraftModelOptions() -> [(String, String)] {
+        let base = allModels.filter { m in
+            m.id != modelID && m.virtual != true
+                && (m.modelType == nil || m.modelType == "llm" || m.modelType == "vlm")
+        }
+        let drafters = base.filter(Self.isDflashDraftModel)
+        return [Self.draftModelPlaceholder]
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.id) }
+    }
+
+    static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
+        if let type = model.configModelType?.lowercased(),
+           dflashDrafterConfigModelTypes.contains(type) {
+            return true
+        }
+        let searchText = [model.id, model.modelPath, model.sourceRepoId, model.configModelType]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        return searchText.range(
+            of: #"(^|[-_/\s])dflash[0-9]*($|[-_/\s])"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     /// Draft-model options for VLM MTP. mlx-vlm's MTP loop takes an
@@ -1326,6 +1366,43 @@ final class ModelSettingsScreenVM {
             out.append((m.id, m.id))
         }
         return out
+    }
+
+    /// Adapters that fit this model, plus the saved one even when it does not
+    /// or lives outside the model folders. The value is the adapter path.
+    func loraAdapterOptions() -> [(String, String)] {
+        var out: [(String, String)] = [
+            ("", String(localized: "settings.advanced.lora_adapter.none",
+                        defaultValue: "None",
+                        comment: "LoRA adapter picker option that applies no adapter")),
+        ]
+        if !loraAdapter.isEmpty, !loraAdapters.contains(where: { $0.path == loraAdapter }) {
+            out.append((loraAdapter, URL(fileURLWithPath: loraAdapter).lastPathComponent))
+        }
+        for adapter in loraAdapters where adapter.problem == nil || adapter.path == loraAdapter {
+            out.append((adapter.path, "\(adapter.id) · r\(adapter.rank)"))
+        }
+        return out
+    }
+
+    /// The selected adapter's training base and targets, its problem, or a hint.
+    var loraAdapterDetail: String {
+        if let adapter = loraAdapters.first(where: { $0.path == loraAdapter }) {
+            if let problem = adapter.problem { return problem }
+            let base = adapter.baseModel ?? "?"
+            let targets = adapter.targets.joined(separator: ", ")
+            return String(localized: "settings.advanced.lora_adapter.info",
+                          defaultValue: "Trained on \(base) · \(targets)",
+                          comment: "LoRA adapter details: training base model and adapted projections")
+        }
+        if loraAdapters.isEmpty && loraAdapter.isEmpty {
+            return String(localized: "settings.advanced.lora_adapter.empty",
+                          defaultValue: "No LoRA adapters found. Put an adapter folder (with adapter_config.json) in a model folder.",
+                          comment: "Shown when the model folders hold no LoRA adapter")
+        }
+        return String(localized: "settings.advanced.lora_adapter.sub",
+                      defaultValue: "Adapters that do not fit this model are not listed. Applies after the model reloads.",
+                      comment: "Sublabel for the LoRA adapter picker")
     }
 
     static func isVlmMtpDraftModelCandidate(_ model: ModelDTO, currentModelID: String) -> Bool {
@@ -1354,10 +1431,10 @@ final class ModelSettingsScreenVM {
     }
 
     var isA8PrefillModel: Bool {
-        // qwen4_exp (Qwen3.8-Flash-Next) and DeepSeek V4.1 match exactly: only
-        // those validated families have routed-expert A8, not every qwen4*.
+        // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
+        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
@@ -1621,11 +1698,6 @@ final class ModelSettingsScreenVM {
                                     defaultValue: "CED Prefill",
                                     comment: "Short name of DeepSeek V4.1 CED prefill in the Acceleration row value"))
             }
-            if isQwen4Exp && qwen4GdnDecodeWideProj {
-                items.append(String(localized: "settings.summary.qwen4_wide_decode",
-                                    defaultValue: "Extended Fused Decode",
-                                    comment: "Short name of Qwen4 extended fused decode in the Acceleration row value"))
-            }
             if showsA8Prefill && a8PrefillEnabled {
                 items.append(String(localized: "settings.summary.qwen_oq_a8",
                                     defaultValue: "INT8 Prefill",
@@ -1703,6 +1775,11 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.experimental.indexcache.label",
                                     defaultValue: "IndexCache",
                                     comment: "Row label for the DSA IndexCache toggle"))
+            }
+            if loopcdSupported && loopcdEnabled {
+                items.append(String(localized: "settings.experimental.loopcd.label",
+                                    defaultValue: "LoopCD",
+                                    comment: "Row label for the LoopCD toggle"))
             }
             if specprefillEnabled {
                 items.append(String(localized: "settings.experimental.specprefill.label",
@@ -1831,6 +1908,10 @@ final class ModelSettingsScreenVM {
                     out[ProfileSettingsKey.moeExpertOffloadResidentFraction] = AnyCodable(fraction)
                 }
             }
+            if loopcdSupported {
+                putBool(ProfileSettingsKey.loopcdEnabled, loopcdEnabled)
+                putBool(ProfileSettingsKey.loopcdSkipThinking, loopcdSkipThinking)
+            }
             putBool(ProfileSettingsKey.turboquantKvEnabled, turboquantKvEnabled)
             if turboquantKvEnabled {
                 putString(ProfileSettingsKey.turboquantKvScheme, turboquantKvScheme)
@@ -1840,7 +1921,7 @@ final class ModelSettingsScreenVM {
                     out[ProfileSettingsKey.turboquantKvBits] = AnyCodable(bits)
                 }
             }
-            // A hidden A8 row stays unset (on) rather than saved.
+            // A hidden A8 row stays unset rather than saved.
             if showsA8Prefill {
                 putBool(ProfileSettingsKey.a8PrefillEnabled, a8PrefillEnabled)
                 if a8PrefillEnabled {
@@ -1906,6 +1987,7 @@ final class ModelSettingsScreenVM {
                 putString(ProfileSettingsKey.vlmMtpDraftModel, vlmMtpDraftModel)
                 putInt(ProfileSettingsKey.vlmMtpDraftBlockSize, vlmMtpDraftBlockSize)
             }
+            putString(ProfileSettingsKey.loraAdapter, loraAdapter)
         }
 
         return out
@@ -2143,6 +2225,7 @@ final class ModelSettingsScreenVM {
             ProfileSettingsKey.repetitionPenalty, ProfileSettingsKey.presencePenalty,
             ProfileSettingsKey.reasoningParser, ProfileSettingsKey.guidedGrammar,
             ProfileSettingsKey.chatTemplateKwargs, ProfileSettingsKey.forcedCtKwargs,
+            ProfileSettingsKey.loraAdapter,
         ]
         for key in clearable where body[key] == nil {
             body[key] = AnyCodable(NSNull())

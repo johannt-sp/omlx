@@ -27,12 +27,6 @@
 //                            Completed quant tasks expose an "Upload to HF"
 //                            button that opens the upload sheet.
 //
-//   Upload sheet          — credentials + repo + README configuration, then
-//                            POST /admin/api/upload/start. The HF token
-//                            lives only in the macOS Keychain (service
-//                            "app.omlx.hf-upload"); never persisted to
-//                            UserDefaults or files.
-//
 //   Upload Tasks          — mirror of the Queue section for upload jobs.
 //                            Polled in the same iteration as quant tasks
 //                            (2 s while either side is active, 6 s idle).
@@ -68,7 +62,7 @@ struct QuantizationScreen: View {
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
                 oqLevel: $vm.oqLevel,
-                enhanced: vm.enhanced,
+                variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
                 modelsLoaded: vm.modelsLoaded,
                 onStart: { vm.startQuantization(client: services.client) }
@@ -84,6 +78,8 @@ struct QuantizationScreen: View {
 
             EnhancedQuantizationSection(
                 enabled: $vm.enhanced,
+                hadamard: $vm.hadamard,
+                supportsOqh: vm.selectedSupportsOqh,
                 reuseCache: $vm.imatrixReuseCache,
                 cachePath: $vm.imatrixCachePath,
                 strictCoverage: $vm.imatrixStrict
@@ -94,8 +90,11 @@ struct QuantizationScreen: View {
                 isOpen: $vm.advancedOpen,
                 selectedIsVLM: vm.selectedIsVLM,
                 selectedHasMTP: vm.selectedHasMTP,
+                selectedHasEngram: vm.selectedHasEngram,
+                selectedEngramIsV41: vm.selectedEngramIsV41,
                 textOnly: $vm.textOnly,
                 preserveMtp: $vm.preserveMtp,
+                preserveNgram: $vm.preserveNgram,
                 dtype: $vm.dtype
             )
             .padding(.bottom, 12)
@@ -139,6 +138,15 @@ struct QuantizationScreen: View {
         .onChange(of: vm.preserveMtp) { _, _ in
             vm.scheduleEstimateRefresh(client: services.client)
         }
+        .onChange(of: vm.preserveNgram) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.textOnly) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
+        .onChange(of: vm.dtype) { _, _ in
+            vm.scheduleEstimateRefresh(client: services.client)
+        }
         .sheet(item: $vm.uploadTarget) { task in
             UploadModalView(task: task, vm: vm, client: services.client)
         }
@@ -153,7 +161,7 @@ private struct SourceModelSection: View {
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
     @Binding var oqLevel: Double
-    let enhanced: Bool
+    let variantSuffix: String
     let isStarting: Bool
     let modelsLoaded: Bool
     let onStart: () -> Void
@@ -268,12 +276,12 @@ private struct SourceModelSection: View {
         return opts
     }
 
-    // Mirrors the HTML <option>s. oQe keeps the same bit levels, but makes
-    // the output variant explicit in the picker, as the web UI does.
+    // Mirrors the HTML <option>s. oQe and oQh keep the same bit levels, but
+    // make the output variant explicit in the picker, as the web UI does.
     private var levelOptions: [PopupOption<Double>] {
         Self.levelValues.map { level in
             let number = level.rounded() == level ? String(Int(level)) : String(level)
-            return PopupOption(value: level, label: "oQ\(number)\(enhanced ? "e" : "")")
+            return PopupOption(value: level, label: "oQ\(number)\(variantSuffix)")
         }
     }
 
@@ -335,8 +343,11 @@ private struct AdvancedSection: View {
     @Binding var isOpen: Bool
     let selectedIsVLM: Bool
     let selectedHasMTP: Bool
+    let selectedHasEngram: Bool
+    let selectedEngramIsV41: Bool
     @Binding var textOnly: Bool
     @Binding var preserveMtp: Bool
+    @Binding var preserveNgram: Bool
     @Binding var dtype: String
 
     @Environment(\.omlxTheme) private var theme
@@ -397,6 +408,27 @@ private struct AdvancedSection: View {
                             .disabled(!selectedHasMTP)
                     }
 
+                    if selectedHasEngram {
+                        Row(
+                            label: selectedEngramIsV41
+                                ? String(localized: "quant.advanced.preserve_ngram.label",
+                                         defaultValue: "Keep original Engram tables",
+                                         comment: "Toggle row label: keep DeepSeek V4.1 Engram tables in FP8")
+                                : String(localized: "quant.advanced.preserve_ngram_qwen4.label",
+                                         defaultValue: "Keep original PLE table",
+                                         comment: "Toggle row label: keep the Qwen4 n-gram PLE table at full precision"),
+                            sublabel: selectedEngramIsV41
+                                ? String(localized: "quant.advanced.preserve_ngram.sub",
+                                         defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
+                                         comment: "Toggle row sublabel: effect of keeping the original Engram tables")
+                                : String(localized: "quant.advanced.preserve_ngram_qwen4.sub",
+                                         defaultValue: "Keep the n-gram PLE table at its original precision instead of quantizing it (larger on disk)",
+                                         comment: "Toggle row sublabel: effect of keeping the Qwen4 PLE table")
+                        ) {
+                            RowSwitch(isOn: $preserveNgram)
+                        }
+                    }
+
                     Row(
                         label: String(localized: "quant.advanced.dtype.label",
                                       defaultValue: "Non-quant dtype",
@@ -424,6 +456,8 @@ private struct AdvancedSection: View {
 /// intentionally sent rather than replaced with a client-specific path.
 private struct EnhancedQuantizationSection: View {
     @Binding var enabled: Bool
+    @Binding var hadamard: Bool
+    let supportsOqh: Bool
     @Binding var reuseCache: Bool
     @Binding var cachePath: String
     @Binding var strictCoverage: Bool
@@ -452,6 +486,19 @@ private struct EnhancedQuantizationSection: View {
             }
 
             if enabled {
+                if supportsOqh {
+                    Row(
+                        label: String(localized: "quant.enhanced.hadamard.label",
+                                      defaultValue: "Rotated codes (oQh)",
+                                      comment: "Toggle label that builds the oQh variant of an oQe model"),
+                        sublabel: String(localized: "quant.enhanced.hadamard.sub",
+                                         defaultValue: "Same size as oQe with lower error: weights are stored in a Hadamard-rotated basis with one scale per row. Needs the oQh kernels to run.",
+                                         comment: "Toggle sublabel explaining the oQh variant")
+                    ) {
+                        RowSwitch(isOn: $hadamard)
+                    }
+                }
+
                 Row(
                     label: String(localized: "quant.enhanced.reuse.label",
                                   defaultValue: "Reuse imatrix cache",
@@ -942,39 +989,33 @@ private struct UploadModalView: View {
                     label: String(localized: "quant.upload_modal.token.label",
                                   defaultValue: "HF token",
                                   comment: "Row label for the HF token input"),
-                    sublabel: String(localized: "quant.upload_modal.token.sub",
-                                     defaultValue: "Stored in macOS Keychain. Needs write access to your account.",
-                                     comment: "Row sublabel explaining where the HF token is stored")
+                    sublabel: String(localized: "quant.upload_modal.token.set_in_settings",
+                                     defaultValue: "Set in Settings > Server. Needs write access to your account.",
+                                     comment: "Row sublabel explaining where the HF token is set")
                 ) {
-                    HStack(spacing: 6) {
-                        TextInput(
-                            text: $vm.uploadToken,
-                            placeholder: "hf_…",
-                            isSecure: true,
-                            mono: true,
-                            width: .controlMedium
-                        )
-                        Button {
-                            Task { await vm.validateUploadToken(client: client) }
-                        } label: {
-                            if vm.isValidatingToken {
-                                ProgressView().controlSize(.small)
-                                Text(String(localized: "quant.upload_modal.token.validating",
-                                            defaultValue: "Validating…",
-                                            comment: "Button label while the HF token validation request is in flight"))
-                            } else {
-                                Text(vm.uploadValidatedUsername == nil
-                                     ? String(localized: "quant.upload_modal.token.validate",
-                                              defaultValue: "Validate",
-                                              comment: "Button label that triggers HF token validation")
-                                     : String(localized: "quant.upload_modal.token.revalidate",
-                                              defaultValue: "Re-validate",
-                                              comment: "Button label that re-runs HF token validation after a successful one"))
-                            }
+                    Button {
+                        Task {
+                            await vm.validateUploadToken(client: client)
+                            localError = vm.lastUploadError
                         }
-                        .buttonStyle(.omlx(.normal, size: .small))
-                        .disabled(vm.isValidatingToken || vm.uploadToken.isEmpty)
+                    } label: {
+                        if vm.isValidatingToken {
+                            ProgressView().controlSize(.small)
+                            Text(String(localized: "quant.upload_modal.token.validating",
+                                        defaultValue: "Validating…",
+                                        comment: "Button label while the HF token validation request is in flight"))
+                        } else {
+                            Text(vm.uploadValidatedUsername == nil
+                                 ? String(localized: "quant.upload_modal.token.validate",
+                                          defaultValue: "Validate",
+                                          comment: "Button label that triggers HF token validation")
+                                 : String(localized: "quant.upload_modal.token.revalidate",
+                                          defaultValue: "Re-validate",
+                                          comment: "Button label that re-runs HF token validation after a successful one"))
+                        }
                     }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(vm.isValidatingToken)
                 }
 
                 if vm.uploadValidatedUsername != nil && !vm.uploadOrgs.isEmpty {
@@ -1038,6 +1079,10 @@ private struct UploadModalView: View {
                         Text(vm.uploadNamespace.isEmpty ? "<namespace>/" : "\(vm.uploadNamespace)/")
                             .font(.omlxMono(11.5))
                             .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .frame(maxWidth: 120, alignment: .trailing)
+                            .fixedSize()
                         TextInput(
                             text: $repoName,
                             placeholder: "model-id",
@@ -1193,7 +1238,6 @@ private struct UploadModalView: View {
         let body = HFUploadStartRequest(
             modelPath: task.outputPath,
             repoId: "\(vm.uploadNamespace)/\(trimmed)",
-            hfToken: vm.uploadToken,
             readmeSourcePath: readmeSourcePath,
             autoReadme: readmeSourcePath.isEmpty,
             redownloadNotice: readmeSourcePath.isEmpty && addRedownloadNotice,
@@ -1479,16 +1523,18 @@ private struct AboutSection: View {
 
 // MARK: - Keychain helper
 
-// Thin SecItem wrapper. Single account/service pair — the upload screen is
-// the only consumer right now, so we keep the surface small. All accesses
-// happen on the main actor (called from the VM); the SecItem APIs are
-// thread-safe so we don't need additional locking.
 enum Keychain {
-    private static let service = "app.omlx.hf-upload"
-    private static let account = "huggingface-token"
+    struct Item: Sendable {
+        let service: String
+        let account: String
+
+        static let askAIRemoteKey = Item(service: "app.omlx.ask-ai-remote", account: "api-key")
+    }
 
     /// Returns the stored token or `nil` if no item exists / the read fails.
-    static func read() -> String? {
+    static func read(_ item: Item) -> String? {
+        let service = item.service
+        let account = item.account
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -1509,8 +1555,10 @@ enum Keychain {
     /// Writes (or updates) the stored token. No-op on empty input so we
     /// don't accidentally clobber an existing entry with an empty string.
     @discardableResult
-    static func write(_ value: String) -> Bool {
+    static func write(_ value: String, to item: Item) -> Bool {
         guard let data = value.data(using: .utf8), !value.isEmpty else { return false }
+        let service = item.service
+        let account = item.account
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -1530,7 +1578,9 @@ enum Keychain {
     }
 
     @discardableResult
-    static func delete() -> Bool {
+    static func delete(_ item: Item) -> Bool {
+        let service = item.service
+        let account = item.account
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

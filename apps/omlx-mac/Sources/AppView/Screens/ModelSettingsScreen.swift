@@ -129,7 +129,7 @@ private struct Header: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Squircle(systemSymbol: "cpu", size: 44, gradient: SquircleGradient.models)
+            ModelIconTile(modelType: model?.modelType, size: 44)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(model?.displayTitle ?? "—")
@@ -142,8 +142,10 @@ private struct Header: View {
                     }
                 }
                 if let m = model {
-                    Text("\(m.id) · \(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))")
-                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize)]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1221,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1357,6 +1359,30 @@ private struct AdvancedPage: View {
                                  comment: "Subtitle for the chat-template kwargs section")
             )
             ChatTemplateKwargsEditor(vm: vm, client: client)
+        }
+
+        if showsLLMRows {
+            SectionHeader(
+                String(localized: "settings.advanced.lora_adapter.section",
+                       defaultValue: "LoRA Adapter",
+                       comment: "Section header above the LoRA adapter picker"),
+                subtitle: String(localized: "settings.advanced.lora_adapter.subtitle",
+                                 defaultValue: "Apply a LoRA adapter from the model folders on top of these weights.",
+                                 comment: "Subtitle for the LoRA adapter section")
+            )
+            ListGroup {
+                Row(label: String(localized: "settings.advanced.lora_adapter.label",
+                                  defaultValue: "Adapter",
+                                  comment: "Row label for the LoRA adapter picker"),
+                    sublabel: vm.loraAdapterDetail,
+                    isLast: true) {
+                    Popup(
+                        selection: vm.bindProfile($vm.loraAdapter),
+                        width: .controlWide,
+                        options: vm.loraAdapterOptions()
+                    )
+                }
+            }
         }
 
         if vm.embeddingAudioSupported {
@@ -1563,8 +1589,8 @@ private struct PrefillAcceleratorGroup: View {
                                 comment: "Picker suffix for a paired Mac that does not answer"))
         } else if device.versionOk != true {
             parts.append(String(localized: "settings.acceleration.prefill_helper.update",
-                                defaultValue: "needs the same oMLX version",
-                                comment: "Picker suffix for a paired Mac on another oMLX version"))
+                                defaultValue: "needs an update",
+                                comment: "Picker suffix for a paired helper that needs an update"))
         } else if let fit = device.layersFit, fit > 0 {
             parts.append(String(localized: "settings.acceleration.prefill_helper.fits",
                                 defaultValue: "\(fit) layers fit",
@@ -1675,6 +1701,11 @@ private struct PrefillAcceleratorGroup: View {
                 text += " · " + String(localized: "settings.acceleration.prefill_helper.state.last_prompt",
                                        defaultValue: "last prompt \(last.tokens) tokens in \(seconds)s",
                                        comment: "Prefill Accelerator status suffix with the last prompt timing")
+            }
+            if status.outOfMemory == true {
+                text += " · " + String(localized: "settings.acceleration.prefill_helper.state.out_of_memory",
+                                       defaultValue: "ran out of GPU memory for a prompt",
+                                       comment: "Prefill Accelerator status suffix after a prompt went past the helper's GPU memory and ran on this Mac")
             }
             return text
         case "offline":
@@ -1877,8 +1908,19 @@ private struct ExternalEngineRow: View {
         if let selected, !selected.compatible, let reason = selected.reason, !reason.isEmpty {
             return reason
         }
-        if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
-            return reason
+        if usableEngine == nil {
+            let reasons = engines.compactMap { engine in
+                engine.reason.flatMap { $0.isEmpty ? nil : engines.count > 1 ? "\(engine.label): \($0)" : $0 }
+            }
+            if !reasons.isEmpty { return reasons.joined(separator: " ") }
+        }
+        if let selected, let note = selected.note, !note.isEmpty {
+            return note
+        }
+        if (selected?.id ?? engines.first?.id) == "transformers" {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",
@@ -1886,7 +1928,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine in its own process instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 
@@ -2256,7 +2298,7 @@ private struct AccelerationSection: View {
                     Popup(
                         selection: vm.bindProfile($vm.dflashDraftModel),
                         width: .controlWide,
-                        options: vm.draftModelOptions()
+                        options: vm.dflashDraftModelOptions()
                     )
                 }
                 Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",
@@ -2355,8 +2397,6 @@ private struct AccelerationSection: View {
                 }
             }
 
-            // Family-specific kernels. CED prefill and extended fused decode
-            // are per-model choices outside profiles, so they save on commit.
             if vm.isDeepseekV41 {
                 Row(label: String(localized: "settings.acceleration.ced_prefill.label",
                                   defaultValue: "CED Prefill Acceleration (DeepSeek V4.1)",
@@ -2364,32 +2404,21 @@ private struct AccelerationSection: View {
                     sublabel: String(localized: "settings.acceleration.ced_prefill.sub",
                                      defaultValue: "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
                                      comment: "Sublabel for the DeepSeek V4.1 CED prefill toggle"),
-                    isLast: !vm.isQwen4Exp && !vm.showsA8Prefill) {
+                    isLast: !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.deepseekV41CedPrefillEnabled, save: {
                         Task { await vm.save(.deepseekV41CedPrefill, client: client) }
                     }))
                 }
             }
-            if vm.isQwen4Exp {
-                Row(label: String(localized: "settings.acceleration.qwen4_wide_decode.label",
-                                  defaultValue: "Qwen4 Extended Fused Decode",
-                                  comment: "Row label for the Qwen4 extended fused decode toggle"),
-                    sublabel: String(localized: "settings.acceleration.qwen4_wide_decode.sub",
-                                     defaultValue: "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on.",
-                                     comment: "Sublabel for the Qwen4 extended fused decode toggle"),
-                    isLast: !vm.showsA8Prefill) {
-                    RowSwitch(isOn: vm.bind($vm.qwen4GdnDecodeWideProj, save: {
-                        Task { await vm.save(.qwen4GdnDecodeWideProj, client: client) }
-                    }))
-                }
-            }
-            // The A8 rows do not depend on an ANE backend: Qwen3.8 Flash-Next
-            // and DeepSeek V4.1 have none, but still support A8.
+            // The A8 rows do not depend on an ANE backend, which several A8 families lack.
             if vm.showsA8Prefill {
                 Row(label: String(localized: "settings.experimental.qwen_oq_a8.label",
                                   defaultValue: "INT8 Activation Prefill",
                                   comment: "Row label for the oQ INT8-activation prefill kernels"),
                     sublabel: a8PrefillSublabel,
+                    warning: String(localized: "settings.experimental.qwen_oq_a8.quality_warning",
+                                    defaultValue: "May reduce quality",
+                                    comment: "Warning on the INT8 prefill row: INT8 activations can lower output quality"),
                     isLast: !vm.a8PrefillEnabled) {
                     RowSwitch(isOn: vm.bindProfile($vm.a8PrefillEnabled))
                         .disabled(vm.a8PrefillConflictReason != nil)
@@ -2414,13 +2443,13 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text
@@ -2802,6 +2831,27 @@ private struct ExperimentalSection: View {
                                       placeholder: "4", mono: true, width: .controlNarrow)
                         }
                         RowSwitch(isOn: vm.bindProfile($vm.indexCacheEnabled))
+                    }
+                }
+            }
+
+            if vm.loopcdSupported {
+                Row(label: String(localized: "settings.experimental.loopcd.label",
+                                  defaultValue: "LoopCD",
+                                  comment: "Row label for the LoopCD toggle"),
+                    sublabel: String(localized: "settings.experimental.loopcd.sub",
+                                     defaultValue: "Contrast the last loop pass with the first to choose tokens. Can improve answers, but is slower and uses more memory.",
+                                     comment: "Sublabel describing LoopCD")) {
+                    RowSwitch(isOn: vm.bindProfile($vm.loopcdEnabled))
+                }
+                if vm.loopcdEnabled {
+                    Row(label: String(localized: "settings.experimental.loopcd.skip_thinking.label",
+                                      defaultValue: "Exclude Thinking Blocks",
+                                      comment: "Row label for the toggle that keeps LoopCD out of thinking blocks"),
+                        sublabel: String(localized: "settings.experimental.loopcd.skip_thinking.sub",
+                                         defaultValue: "Apply LoopCD only to the answer and tool calls. Recommended by its authors for coding agents.",
+                                         comment: "Sublabel for the toggle that keeps LoopCD out of thinking blocks")) {
+                        RowSwitch(isOn: vm.bindProfile($vm.loopcdSkipThinking))
                     }
                 }
             }

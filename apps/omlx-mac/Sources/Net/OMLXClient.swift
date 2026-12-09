@@ -87,6 +87,34 @@ final class OMLXClient: ObservableObject {
         try await post("/admin/api/global-settings", body: patch)
     }
 
+    func getTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await get(AdminAPI.transformersRuntime)
+    }
+
+    func downloadTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.transformersRuntimeDownload)
+    }
+
+    func removeTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.transformersRuntime)
+    }
+
+    func getLatestTransformersOnPyPI() async throws -> GlobalSettingsDTO.LatestTransformersOnPyPI {
+        try await get(AdminAPI.latestTransformersOnPyPI)
+    }
+
+    func downloadLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.latestTransformersDownload)
+    }
+
+    func removeLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.latestTransformers)
+    }
+
+    func testWebSearch(_ settings: WebSearchTestRequest) async throws -> WebSearchTestResponse {
+        try await post("/admin/api/web-search/test", body: settings, timeout: 60)
+    }
+
     func getServerInfo() async throws -> ServerInfoDTO {
         try await get("/admin/api/server-info")
     }
@@ -171,6 +199,10 @@ final class OMLXClient: ObservableObject {
 
     func getGenerationConfig(id: String) async throws -> GenerationConfigDTO {
         try await get(AdminAPI.modelGenerationConfig(id))
+    }
+
+    func listLoRAAdapters(id: String) async throws -> LoRAAdapterListResponse {
+        try await get(AdminAPI.modelLoRAAdapters(id))
     }
 
     /// Server-side lookup of the best omlx.ai benchmarks for this device
@@ -271,6 +303,14 @@ final class OMLXClient: ObservableObject {
 
     func listHFTasks() async throws -> HFTaskListResponse {
         try await get(AdminAPI.hfTasks)
+    }
+
+    func listHFLocalModels() async throws -> HFLocalModelsResponse {
+        try await get(AdminAPI.hfModels)
+    }
+
+    func checkHFModelUpdates(repoIds: [String]) async throws -> HFUpdateCheckResponse {
+        try await post(AdminAPI.hfUpdates, body: HFUpdateCheckRequest(repoIds: repoIds), timeout: 120)
     }
 
     func startHFDownload(
@@ -420,6 +460,11 @@ final class OMLXClient: ObservableObject {
         ))
     }
 
+    func revealApiKey() async throws -> String {
+        let response: RevealApiKeyResponse = try await postEmpty(AdminAPI.revealApiKey)
+        return response.apiKey
+    }
+
     @discardableResult
     func createSubKey(key: String, name: String) async throws -> CreateSubKeyResponse {
         try await post(AdminAPI.subKeys, body: CreateSubKeyRequest(key: key, name: name))
@@ -443,7 +488,10 @@ final class OMLXClient: ObservableObject {
     func estimateOQ(
         modelPath: String,
         oqLevel: Double,
-        preserveMtp: Bool = false
+        preserveMtp: Bool = false,
+        preserveNgramTable: Bool = false,
+        textOnly: Bool = false,
+        dtype: String = "bfloat16"
     ) async throws -> OQEstimateResponse {
         // `oq_level` accepts ints and fractional levels. Send it without a
         // trailing `.0` so the server parses an int when the user picked one.
@@ -454,6 +502,9 @@ final class OMLXClient: ObservableObject {
             URLQueryItem(name: "model_path", value: modelPath),
             URLQueryItem(name: "oq_level", value: levelStr),
             URLQueryItem(name: "preserve_mtp", value: preserveMtp ? "true" : "false"),
+            URLQueryItem(name: "preserve_ngram_table", value: preserveNgramTable ? "true" : "false"),
+            URLQueryItem(name: "text_only", value: textOnly ? "true" : "false"),
+            URLQueryItem(name: "dtype", value: dtype),
         ])
     }
 
@@ -478,8 +529,8 @@ final class OMLXClient: ObservableObject {
 
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
-    func validateHFUploadToken(hfToken: String) async throws -> HFValidateTokenResponse {
-        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest(hfToken: hfToken))
+    func validateHFUploadToken() async throws -> HFValidateTokenResponse {
+        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest())
     }
 
     func listHFUploadModels() async throws -> HFUploadModelsResponse {
@@ -514,6 +565,15 @@ final class OMLXClient: ObservableObject {
     @discardableResult
     func startThroughputBench(_ body: BenchStartRequest) async throws -> BenchStartResponse {
         try await post(AdminAPI.benchStart, body: body)
+    }
+
+    func getActiveThroughputBench() async throws -> BenchActiveResponse {
+        try await get(AdminAPI.benchActive)
+    }
+
+    @discardableResult
+    func removeThroughputQueue(queueId: String) async throws -> BenchQueueResponse {
+        try await delete(AdminAPI.benchQueueRemove(queueId))
     }
 
     func getBenchResults(benchId: String) async throws -> BenchResultsResponse {
@@ -591,9 +651,11 @@ final class OMLXClient: ObservableObject {
         try await request("GET", path: path, query: query, body: nil)
     }
 
-    private func post<U: Encodable, T: Decodable>(_ path: String, body: U) async throws -> T {
+    private func post<U: Encodable, T: Decodable>(
+        _ path: String, body: U, timeout: TimeInterval? = nil
+    ) async throws -> T {
         let data = try encoder.encode(body)
-        return try await request("POST", path: path, body: data)
+        return try await request("POST", path: path, body: data, timeout: timeout)
     }
 
     private func put<U: Encodable, T: Decodable>(_ path: String, body: U) async throws -> T {
@@ -622,6 +684,7 @@ final class OMLXClient: ObservableObject {
         path: String,
         query: [URLQueryItem] = [],
         body: Data?,
+        timeout: TimeInterval? = nil,
         isRetry: Bool = false
     ) async throws -> T {
         var components = URLComponents()
@@ -633,6 +696,7 @@ final class OMLXClient: ObservableObject {
         guard let url = components.url else { throw OMLXClientError.invalidURL }
 
         var req = URLRequest(url: url)
+        if let timeout { req.timeoutInterval = timeout }
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil {
@@ -648,7 +712,7 @@ final class OMLXClient: ObservableObject {
                 throw OMLXClientError.unauthenticated
             }
             try await login(apiKey: key)
-            return try await request(method, path: path, query: query, body: body, isRetry: true)
+            return try await request(method, path: path, query: query, body: body, timeout: timeout, isRetry: true)
         }
 
         guard 200..<300 ~= http.statusCode else {

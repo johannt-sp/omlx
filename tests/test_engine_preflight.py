@@ -123,14 +123,13 @@ class TestPreflightOrRaise:
         )
         scheduler._memory_hard_limit_bytes = est.estimated - gb
         scheduler._memory_hot_cache_reserved_bytes = est.kv_exact + 4 * gb
-        # Up to the prompt's own KV may be its protected prefix, not credit.
         hot = [est.kv_exact + 2 * gb]
         monkeypatch.setattr(scheduler, "_hot_cache_cpu_bytes", lambda: hot[0])
 
         scheduler.preflight_or_raise(num_prompt_tokens=65536, request_id="r")
         assert scheduler.preflight_eviction_request(num_prompt_tokens=65536) is None
 
-        hot[0] = est.kv_exact + gb // 2
+        hot[0] = gb // 2
         with pytest.raises(PrefillMemoryExceededError):
             scheduler.preflight_or_raise(num_prompt_tokens=65536, request_id="r")
 
@@ -551,6 +550,40 @@ async def test_vlm_preflight_chat_adds_image_token_budget(monkeypatch):
     await engine.preflight_chat(messages=messages)
     # 1000 text tokens + 2 images * 1280
     assert seen["num_prompt_tokens"] == 1000 + 2 * _IMAGE_TOKEN_UPPER_BOUND_FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_vlm_preflight_chat_reuses_prepared_prompt(monkeypatch):
+    """A prepared prompt replaces the render and encode, not the image budget."""
+    from omlx.engine.vlm import _IMAGE_TOKEN_UPPER_BOUND_FALLBACK, VLMBatchedEngine
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(VLMBatchedEngine, scheduler)
+    engine._apply_chat_template = MagicMock()
+
+    seen: dict = {}
+
+    def _capture(num_prompt_tokens, **kwargs):
+        seen["num_prompt_tokens"] = num_prompt_tokens
+
+    scheduler.preflight_or_raise = _capture  # type: ignore[assignment]
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "image_url", "image_url": {"url": _TINY_PNG_DATA_URI}},
+            ],
+        }
+    ]
+    await engine.preflight_chat(
+        messages=messages, _prepared_prompt=("hello", list(range(1000)))
+    )
+
+    engine._apply_chat_template.assert_not_called()
+    engine._tokenizer.encode.assert_not_called()
+    assert seen["num_prompt_tokens"] == 1000 + _IMAGE_TOKEN_UPPER_BOUND_FALLBACK
 
 
 @pytest.mark.asyncio

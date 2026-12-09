@@ -341,13 +341,13 @@ private struct StatTilesRow: View {
                 label: String(localized: "status.tile.total",
                               defaultValue: "Total Prefill Tokens",
                               comment: "Stat tile label for total prefill tokens processed"),
-                value: stats.map { CountFormat.compact($0.totalPromptTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalPromptTokens) } ?? "—"
             )
             StatTile(
                 label: String(localized: "status.tile.cached",
                               defaultValue: "Cached Tokens",
                               comment: "Stat tile label for cached tokens"),
-                value: stats.map { CountFormat.compact($0.totalCachedTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalCachedTokens) } ?? "—"
             )
             StatTile(
                 label: String(localized: "status.tile.cache_efficiency",
@@ -613,9 +613,13 @@ private struct UpdatesSection: View {
                 label: String(localized: "status.updates.channel",
                               defaultValue: "Update Channel",
                               comment: "Row label for selecting the app update channel"),
-                sublabel: String(localized: "status.updates.channel.sub",
-                                 defaultValue: "Stable, release candidate, or dev builds",
-                                 comment: "Sublabel for the update channel picker")
+                sublabel: updates.effectiveChannel == updates.channel
+                    ? String(localized: "status.updates.channel.sub",
+                             defaultValue: "Stable, release candidate, or dev builds",
+                             comment: "Sublabel for the update channel picker")
+                    : String(localized: "status.updates.channel.installed_sub",
+                             defaultValue: "Includes \(updates.effectiveChannel.displayName) updates for the installed build",
+                             comment: "Update channel sublabel when the installed build widens the selected channel; placeholder is the channel name")
             ) {
                 Popup(
                     selection: Binding(
